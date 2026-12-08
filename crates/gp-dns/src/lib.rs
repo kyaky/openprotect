@@ -910,6 +910,20 @@ pub fn list_dns_journals_in(dir: &std::path::Path) -> Vec<DnsStateJournal> {
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
+        // The journal directory also holds unrelated root-owned state:
+        // the Entra IdP session cookie store (`entra-session-*.json`)
+        // lives here by design, beside the journals. Only `dns-*.json`
+        // — the exact shape [`dns_journal_path_in`] emits — is a
+        // journal; parsing anything else misfiles it and warns on
+        // every doctor run. Skip foreign names at debug, never warn.
+        let is_journal = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name.starts_with("dns-"));
+        if !is_journal {
+            tracing::debug!("gp-dns: skipping non-journal file {}", path.display());
+            continue;
+        }
         match std::fs::read(&path)
             .map_err(|e| e.to_string())
             .and_then(|bytes| {
@@ -3283,6 +3297,29 @@ mod tests_dns_journal {
             .map_err(|e| e.to_string())
             .and_then(|b| serde_json::from_slice::<DnsStateJournal>(&b).map_err(|e| e.to_string()));
         assert!(err.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreign_json_files_are_not_journals() {
+        let dir = tmpdir("foreign-json");
+        // The Entra IdP session cookie store shares the journal
+        // directory by design (one root-owned state dir, two formats).
+        // It is not a DnsStateJournal, and the scan must neither parse
+        // it (the "missing field `instance`" doctor noise) nor warn
+        // on it: only `dns-*.json` names are journals.
+        std::fs::write(
+            dir.join("entra-session-portal-user.json"),
+            br#"{"version":1,"cookies":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("dns-real.json"),
+            serde_json::to_vec(&sample("default")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_dns_journals_in(&dir).len(), 1);
+        assert_eq!(list_dns_journals_in(&dir)[0].instance, "default");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
