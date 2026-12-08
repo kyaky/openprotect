@@ -388,7 +388,10 @@ jobs:
         include:
           - runner: macos-15-intel
             arch: x86_64
-          - runner: macos-14
+          # macos-14 images are retired (GitHub refuses the label with
+          # "configuration 'macos-14-arm64-us-default' is not
+          # supported"); macos-15 is arm64 by default.
+          - runner: macos-15
             arch: arm64
     steps:
       - uses: actions/checkout@v7
