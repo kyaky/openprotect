@@ -2840,8 +2840,70 @@ fn install_gateway_exclude_macos<R: CommandRunner>(
     gateway: Ipv4Addr,
 ) -> Result<(), RouteError> {
     let route_get = run_unix_stdout(runner, "route", "get default", &["-n", "get", "default"])?;
-    let default_gw = parse_default_gateway_macos(&route_get)?;
-    let default_iface = parse_route_get_field(&route_get, "interface");
+    // `route -n get default` is XNU's best-match LOOKUP, not a table
+    // scan: when another VPN owns the default (Tailscale's utun, iCloud
+    // Private Relay), it answers with that VPN's point-to-point tunnel
+    // route, which has NO `gateway:` line at all (a p2p route's next
+    // hop IS the interface). Failing hard there killed every connect
+    // made while that VPN was up (UNSW, 2026-12-08: the lookup showed
+    // `interface: utun4` with no gateway and the whole apply rolled
+    // back).
+    //
+    // The full `netstat -rn -f inet` table still lists BOTH defaults on
+    // such a machine (`default link#19 UCSg utun4` AND `default
+    // 192.168.88.1 UGScIg en0`), so on a gatewayless answer we scan the
+    // table for the default row whose gateway is a real IPv4 address:
+    // the UNDERLAY default. That is the correct pin target (a /32 host
+    // pin outranks the cloned tunnel default, so the transport still
+    // stays out of the tunnel while the other VPN keeps the default),
+    // and nothing below changes: probe-before-add, the add, the EEXIST
+    // adoption and the teardown ownership ledger all run exactly as
+    // before; only the source of (default_gw, default_iface) differs.
+    let (default_gw, default_iface) = match parse_default_gateway_macos(&route_get) {
+        Ok(gateway) => (gateway, parse_route_get_field(&route_get, "interface")),
+        Err(no_gw) => {
+            tracing::warn!(
+                "gp-route: `route -n get default` names no gateway ({no_gw}); scanning \
+                 `netstat -rn -f inet` for the underlay default"
+            );
+            let table = run_unix_stdout(
+                runner,
+                "netstat",
+                "underlay default scan",
+                &["-rn", "-f", "inet"],
+            )?;
+            match parse_underlay_default_netstat(&table) {
+                Some((gateway, iface)) => {
+                    tracing::info!(
+                        "gp-route: default route is gatewayless (tunnel-owned); using the \
+                         underlay default {gateway} on {iface} as the pin target"
+                    );
+                    (gateway, Some(iface))
+                }
+                None => {
+                    // No non-tunnel gatewayed default anywhere in the
+                    // table: either every default is a gatewayless
+                    // interface route another VPN installed, or the
+                    // only gatewayed default rides another VPN's utun
+                    // (pinning through THAT would route the transport
+                    // into the foreign tunnel and the pin would be
+                    // purged with that tunnel). Either way there is no
+                    // underlay next hop to pin through. Name the tunnel
+                    // interface from the lookup so the operator knows
+                    // WHICH VPN to disconnect.
+                    return Err(RouteError::InvalidConfig(format!(
+                        "no default route with an IP gateway in `netstat -rn -f inet`; \
+                         `route -n get default` shows the default on {} with no gateway: \
+                         another VPN (Tailscale, iCloud Private Relay) is claiming the \
+                         default route with no gateway. Disconnect it and reconnect.",
+                        parse_route_get_field(&route_get, "interface")
+                            .as_deref()
+                            .unwrap_or("?")
+                    )));
+                }
+            }
+        }
+    };
 
     // Probe-before-add, mirroring the Windows `/32` pin path and closing
     // the same hazard the cross-platform ownership contract states:
@@ -3324,6 +3386,66 @@ fn parse_default_gateway_macos(output: &str) -> Result<String, RouteError> {
     Err(RouteError::InvalidConfig(format!(
         "route -n get default output missing gateway: {output:?}"
     )))
+}
+
+/// The default row in `netstat -rn -f inet` output whose gateway is a
+/// real dotted-quad address: `(gateway, Netif)`. Pure, tested
+/// everywhere.
+///
+/// A default row reads `default <gateway> <flags> <netif> [expire]`,
+/// and netstat's Netif is the LAST non-empty column (a blank Expire is
+/// simply not printed for default rows). Only rows whose second column
+/// parses as an IPv4 address qualify: `link#19` and a bare interface
+/// name are the gatewayless (point-to-point / on-link) shapes this scan
+/// exists to escape. Among the qualifying rows the FIRST one whose
+/// Netif is not a tunnel interface wins (the underlay: en0 and
+/// friends), so a Tailscale-style first row can never hide a real
+/// default behind it.
+///
+/// A gatewayed default that rides a tunnel interface is NOT a
+/// fallback: it is some other VPN's tunnel peer, and pinning the
+/// transport through it would (a) send the GlobalProtect transport
+/// into that foreign tunnel and (b) leave the pin purged with the
+/// tunnel the moment that VPN disconnects — the silent wrong-pin
+/// failure the scan must never substitute for the loud answer. When
+/// no non-tunnel gatewayed default exists the scan returns None and
+/// the caller raises the operator-facing InvalidConfig diagnostic
+/// instead.
+#[cfg(any(target_os = "macos", test))]
+fn parse_underlay_default_netstat(output: &str) -> Option<(String, String)> {
+    for line in output.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // With fewer than four columns there is no Netif to read, and
+        // anything not starting at the literal `default` is not a
+        // default row at all (headers, `Internet:`, host rows).
+        if cols.first() != Some(&"default") || cols.len() < 4 {
+            continue;
+        }
+        let Ok(gateway) = cols[1].parse::<Ipv4Addr>() else {
+            continue;
+        };
+        let netif = cols[cols.len() - 1];
+        if !is_tunnel_iface(netif) {
+            return Some((gateway.to_string(), netif.to_string()));
+        }
+    }
+    None
+}
+
+/// Interface prefixes that carry tunnels on macOS. `utun` covers the
+/// kernel utun family (Tailscale, iCloud Private Relay, every NE
+/// VPN); `ppp` covers L2TP/IPsec dial-outs, `ipsec` the IKE
+/// interfaces, `tun` tuntaposx-style TUN devices, `wg` WireGuard
+/// third-party ports. No macOS underlay interface carries any of
+/// these prefixes, so a gatewayed default on one of them is always a
+/// foreign VPN's transport — the exact anti-shape of an underlay.
+#[cfg(any(target_os = "macos", test))]
+const TUNNEL_IFACE_PREFIXES: [&str; 5] = ["utun", "ppp", "ipsec", "tun", "wg"];
+
+/// Whether `netif` is a tunnel-family interface (never an underlay).
+#[cfg(any(target_os = "macos", test))]
+fn is_tunnel_iface(netif: &str) -> bool {
+    TUNNEL_IFACE_PREFIXES.iter().any(|p| netif.starts_with(p))
 }
 
 fn parse_ipv4_cidr(route: &str) -> Result<(Ipv4Addr, Ipv4Addr), RouteError> {
@@ -8646,6 +8768,142 @@ interface: en0
         assert!(
             calls.iter().any(|c| c.contains(&"add".to_string())),
             "add must still run: {calls:?}"
+        );
+    }
+
+    /// REAL failure fixtures from the machine that produced the
+    /// 2026-12-08 incident: with Tailscale (system-extension VPN) up,
+    /// `route -n get default` answers with the tunnel's point-to-point
+    /// default on utun4, which has NO `gateway:` line (verbatim,
+    /// spacing included).
+    const GATEWAYLESS_DEFAULT_ROUTE: &str = "   route to: default
+destination: default
+       mask: default
+  interface: utun4
+      flags: <UP,DONE,CLONING,STATIC,GLOBAL>
+ recvpipe  sendpipe  ssthresh  rtt,msec    rttvar  hopcount      mtu     expire
+       0         0         0         0         0         0      1280         0
+";
+
+    /// The REAL `netstat -rn -f inet` head from that same machine,
+    /// re-addressed per this module's convention (192.168.88.1 →
+    /// 192.0.2.1): Tailscale's gatewayless default (`link#19` on utun4)
+    /// is listed FIRST, the underlay default via en0 SECOND.
+    const TAILSCALE_NETSTAT: &str = "Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            link#19            UCSg                utun4
+default            192.0.2.1          UGScIg                en0
+3.175.115.35       link#19            UHWIig              utun4
+4.150.223.104      link#19            UHWIig              utun4
+";
+
+    /// The incident's exact shape: a gatewayless tunnel default no
+    /// longer aborts the install. The netstat scan finds the underlay
+    /// default (192.0.2.1 via en0, the SECOND default row) and the pin
+    /// is added via it; the probe still gates and the add argv is
+    /// unchanged.
+    #[test]
+    fn apply_macos_gatewayless_default_falls_back_to_underlay_netstat_scan() {
+        let gateway = Ipv4Addr::new(198, 51, 100, 230);
+        let runner = FakeRunner::new(vec![
+            Ok(FakeRunner::ok()),                                       // ifconfig
+            Ok(FakeRunner::ok_stdout(GATEWAYLESS_DEFAULT_ROUTE)),       // get default: no gateway
+            Ok(FakeRunner::ok_stdout(TAILSCALE_NETSTAT)),               // underlay default scan
+            Ok(FakeRunner::ok_stdout(&default_fallback_for_test_gw())), // probe: absent
+            Ok(FakeRunner::ok()),                                       // our add
+            Ok(FakeRunner::ok()),                                       // split route
+        ]);
+        let state = apply_with(
+            &runner,
+            &cfg_with_gateway(vec!["198.51.100.0/16"], Some(gateway)),
+        )
+        .unwrap();
+        assert_eq!(
+            state.installed_gateway_exclude,
+            Some(GatewayPinState {
+                ip: gateway,
+                prior_entry: Some("192.0.2.1".into()),
+                ownership: PinOwnership::Created,
+            })
+        );
+        let calls = runner.calls.borrow();
+        assert_eq!(calls[1], vec!["route", "-n", "get", "default"]);
+        assert_eq!(calls[2], vec!["netstat", "-rn", "-f", "inet"]);
+        assert_eq!(
+            calls[3],
+            vec!["route", "-n", "get", "-host", "198.51.100.230"]
+        );
+        assert_eq!(
+            calls[4],
+            vec!["route", "-n", "add", "-host", "198.51.100.230", "192.0.2.1"]
+        );
+    }
+
+    /// Gatewayless lookup AND no IPv4-gatewayed default anywhere in the
+    /// table: the diagnostic must name the tunnel interface from the
+    /// lookup and tell the operator what to do, and no route may be
+    /// added (the interface address is rolled back as on any failure).
+    #[test]
+    fn apply_macos_gatewayless_default_without_underlay_row_is_a_clear_error() {
+        let gateway = Ipv4Addr::new(198, 51, 100, 230);
+        let only_tunnel_default = "Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\ndefault            link#19            UCSg                utun4\n";
+        let runner = FakeRunner::new(vec![
+            Ok(FakeRunner::ok()),                                 // ifconfig
+            Ok(FakeRunner::ok_stdout(GATEWAYLESS_DEFAULT_ROUTE)), // get default: no gateway
+            Ok(FakeRunner::ok_stdout(only_tunnel_default)),       // scan: nothing to pin through
+            Ok(FakeRunner::ok()),                                 // rollback: ifconfig addr delete
+        ]);
+        let err = apply_with(
+            &runner,
+            &cfg_with_gateway(vec!["198.51.100.0/16"], Some(gateway)),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RouteError::InvalidConfig(ref m)
+                if m.contains("utun4") && m.contains("Tailscale") && m.contains("reconnect")),
+            "{err:?}"
+        );
+        let calls = runner.calls.borrow();
+        assert!(
+            !calls.iter().any(|c| c.len() > 2 && c[2] == "add"),
+            "no route may be added without an underlay gateway: {calls:?}"
+        );
+        assert_eq!(calls.last().unwrap()[0], "ifconfig", "addr rolled back");
+    }
+
+    /// The fallback must stay a FALLBACK: with a normal gatewayed
+    /// `route -n get default` answer the direct branch runs the exact
+    /// pre-fix call sequence and never issues a netstat scan.
+    #[test]
+    fn apply_macos_gatewayed_default_never_scans_netstat() {
+        let gateway = Ipv4Addr::new(198, 51, 100, 230);
+        let runner = FakeRunner::new(vec![
+            Ok(FakeRunner::ok()),                                       // ifconfig
+            Ok(FakeRunner::ok_stdout(DEFAULT_ROUTE)),                   // get default: gatewayed
+            Ok(FakeRunner::ok_stdout(&default_fallback_for_test_gw())), // probe: absent
+            Ok(FakeRunner::ok()),                                       // our add
+            Ok(FakeRunner::ok()),                                       // split route
+        ]);
+        let state = apply_with(
+            &runner,
+            &cfg_with_gateway(vec!["198.51.100.0/16"], Some(gateway)),
+        )
+        .unwrap();
+        assert_eq!(
+            state.installed_gateway_exclude.map(|p| p.ownership),
+            Some(PinOwnership::Created)
+        );
+        let calls = runner.calls.borrow();
+        assert_eq!(
+            calls.len(),
+            5,
+            "no extra call in the gatewayed path: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c[0] == "netstat"),
+            "a gatewayed default must take the direct branch: {calls:?}"
         );
     }
 }
@@ -14919,5 +15177,92 @@ default            192.168.88.1       UGScg                 en0
                 "{out:?}"
             );
         }
+    }
+}
+
+/// `parse_underlay_default_netstat` against the REAL fixtures from the
+/// machine that produced the 2026-12-08 incident. Not gated on macOS:
+/// the parser is pure, so these run on every CI lane (same reasoning
+/// as [`macos_pin_probe_tests`]).
+#[cfg(test)]
+mod underlay_default_netstat_tests {
+    use super::*;
+
+    /// REAL `netstat -rn -f inet` head from the failing machine:
+    /// Tailscale's gatewayless default (`link#19` on utun4) is listed
+    /// FIRST; the underlay default (192.168.88.1 via en0) comes second.
+    const FAILING_MACHINE_NETSTAT: &str = "Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            link#19            UCSg                utun4
+default            192.168.88.1       UGScIg                en0
+3.175.115.35       link#19            UHWIig              utun4
+4.150.223.104      link#19            UHWIig              utun4
+";
+
+    /// The scan must pick the LATER en0 row, never the first (utun)
+    /// default: position in the table is not authority.
+    #[test]
+    fn picks_the_underlay_row_even_when_the_tunnel_row_comes_first() {
+        assert_eq!(
+            parse_underlay_default_netstat(FAILING_MACHINE_NETSTAT),
+            Some(("192.168.88.1".into(), "en0".into()))
+        );
+    }
+
+    /// No IPv4-gatewayed default anywhere: None (the caller turns this
+    /// into the operator-facing diagnostic).
+    #[test]
+    fn all_tunnel_defaults_yield_none() {
+        let only_tunnel = "Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            link#19            UCSg                utun4
+";
+        assert_eq!(parse_underlay_default_netstat(only_tunnel), None);
+    }
+
+    /// A gatewayed default ON a utun with no underlay row anywhere is
+    /// refused (None), never used as a pin target: that gateway is
+    /// another VPN's tunnel peer, so routing the pin through it would
+    /// carry the transport inside the foreign tunnel and the pin would
+    /// be purged the moment that VPN disconnects. The caller turns None
+    /// into the operator-facing diagnostic instead.
+    #[test]
+    fn a_gatewayed_utun_default_is_never_a_pin_target() {
+        let table = "Internet:
+Destination        Gateway            Flags               Netif Expire
+default            link#19            UCSg                utun4
+default            10.200.200.5       UGScIg              utun7
+default            10.0.0.1           UGScIg              ppp0
+default            10.0.1.1           UGScIg              ipsec0
+";
+        assert_eq!(parse_underlay_default_netstat(table), None);
+    }
+
+    /// Headers, host rows and rows too short to carry a Netif never
+    /// match; only the literal `default` destination qualifies.
+    #[test]
+    fn non_default_and_malformed_rows_never_match() {
+        assert_eq!(parse_underlay_default_netstat(""), None);
+        assert_eq!(parse_underlay_default_netstat("Internet:\n"), None);
+        assert_eq!(
+            parse_underlay_default_netstat(
+                "Destination        Gateway            Flags               Netif Expire\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_underlay_default_netstat(
+                "3.175.115.35       link#19            UHWIig              utun4\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_underlay_default_netstat("default link#19 UCSg\n"),
+            None
+        );
     }
 }
