@@ -11,7 +11,6 @@ name = "opc"
 path = "src/main.rs"
 
 [dependencies]
-async-trait = { workspace = true }
 reqwest = { workspace = true }
 gp-proto = { workspace = true }
 gp-auth = { workspace = true }
@@ -28,12 +27,15 @@ clap_complete = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-console = { workspace = true }
 serde_json = { workspace = true }
 serde_urlencoded = "0.7"
-libc = "0.2"
 tracing-appender = "0.2.5"
 rpassword = "7.5.4"
+
+# Unix only: geteuid()/isatty() for the CSD wrapper and stdin checks.
+# A global declaration fires cargo's unused-dependency lint on Windows.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # Native enumeration for wintun_cleanup: SetupAPI for device discovery
@@ -68,3 +70,5 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 wry = "0.57"
 tao = "0.37"
+# Only saml_webview (a macOS-gated module) needs the attribute macro.
+async-trait = { workspace = true }

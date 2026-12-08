@@ -17,9 +17,14 @@ dialoguer = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = "0.23"
-libc = "0.2"
 md5 = "0.8"
 serde_urlencoded = "0.7"
+
+# Unix only: the SAML paste flow's termios/tty handling (STDIN_FILENO,
+# termios save/restore, isatty). A global declaration fires cargo's
+# unused-dependency lint on Windows.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # Windows-only: needed to cancel the blocking stdin read in the SAML
 # paste flow when the HTTP callback wins first. Without

@@ -7,4 +7,9 @@ license.workspace = true
 description = "HIP (Host Information Profile) report generation"
 
 [dependencies]
+
+# Unix only: gethostname() in detect_hostname()'s unix branch (the
+# Windows branch reads COMPUTERNAME). A global declaration fires
+# cargo's unused-dependency lint on Windows.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

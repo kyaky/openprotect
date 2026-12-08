@@ -12,6 +12,11 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+# Unix only: geteuid() for the platform-default socket directory. A
+# global declaration fires cargo's unused-dependency lint on Windows,
+# where the named-pipe path below replaces the socket path entirely.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 # Windows: the liveness probe must open a named pipe with a hard
