@@ -9,7 +9,5 @@ description = "OpenProtect configuration file and credential store"
 [dependencies]
 serde = { workspace = true }
 toml = { workspace = true }
-figment = { workspace = true }
 directories = { workspace = true }
-keyring = { workspace = true }
 thiserror = { workspace = true }
