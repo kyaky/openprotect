@@ -2126,7 +2126,6 @@ dependencies = [
  "async-trait",
  "clap",
  "clap_complete",
- "console",
  "gp-auth",
  "gp-config",
  "gp-dns",
