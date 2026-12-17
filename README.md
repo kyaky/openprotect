@@ -364,6 +364,36 @@ All commands support `--json` for machine-readable output.
 On macOS, use the same privilege context for `connect`, `status`, and
 `disconnect` for a given session.
 
+### Windows network troubleshooting
+
+With Tailscale, prefer ordinary tailnet connectivity without an exit node.
+[Tailscale's guidance](https://tailscale.com/docs/reference/faq/other-vpns)
+excludes exit nodes from the split-tunnel workaround. Selecting **None** in
+the Tailscale exit node menu changes the public internet path for the entire
+machine. OPC never changes that preference or rebuilds Tailscale's default route.
+
+Run `opc doctor --json` to see `tailscale_ipv4_exit_route` separately from
+the OpenProtect leak verdict. `opc diagnose <portal>` checks the portal and
+reports its selected IPv4 path. A working portal host route can mask a
+broken default route. If Windows reports the Tailscale default as `dead` or
+`probe`, `opc connect` waits two seconds and rechecks before authentication.
+If the route remains unavailable, it stops with exit code 3. A healthy exit
+route triggers a coexistence warning. An inconclusive initial check reports
+`unknown` and leaves the connection attempt unchanged.
+
+Run `opc network-log` in a separate terminal before connecting. Leave it running
+through disconnect and press Ctrl+C to stop. It samples immediately and every
+30 seconds. Use `opc network-log --interval 5 --count 120` for about ten minutes,
+or `opc network-log --count 1` for a single snapshot. No startup task is installed.
+
+The recorder reads local adapter state, IP addresses, interface metrics, active
+routes (excluding ordinary on-link local entries), DNS servers and effective
+NRPT rules. It sends no probes and makes no network changes. The JSON lines in
+`%LOCALAPPDATA%\OpenProtect\network\network.jsonl` use UTC timestamps. The
+previous segment is `network.previous.jsonl`. Each segment holds up to 8 MiB.
+Review and redact IPs, adapter names and internal DNS namespaces before sharing.
+Missing sections with an `_error` suffix indicate a failed query.
+
 ## Comparison
 
 | Feature | openconnect | yuezk v2 | **OpenProtect** |

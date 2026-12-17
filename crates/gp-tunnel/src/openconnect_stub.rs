@@ -78,6 +78,11 @@ impl OpenConnectSession {
         Err(not_available())
     }
 
+    #[cfg(windows)]
+    pub fn connected_peer(&self) -> Option<std::net::IpAddr> {
+        None
+    }
+
     pub fn get_ifname(&self) -> Option<String> {
         None
     }

@@ -2,7 +2,11 @@
 
 #[cfg(windows)]
 mod crash_cleanup;
+#[cfg(windows)]
+mod exit_route;
 mod metrics;
+#[cfg(windows)]
+mod network_log;
 #[cfg(windows)]
 mod nrpt_janitor;
 #[cfg(target_os = "macos")]
@@ -551,6 +555,17 @@ enum Commands {
         action: PortalAction,
     },
 
+    /// Record local adapter, route and DNS snapshots until Ctrl+C (Windows).
+    #[cfg(windows)]
+    NetworkLog {
+        /// Seconds between samples.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(5..=3600))]
+        interval: u64,
+        /// Stop after this many samples. Omit for continuous recording.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        count: Option<u64>,
+    },
+
     /// Run connectivity diagnostics against a portal.
     ///
     /// Checks DNS resolution, TCP reachability, TLS handshake, and
@@ -802,6 +817,10 @@ fn classify_exit_code(err: &anyhow::Error) -> i32 {
     // --- Typed checks (precise, no false positives) ---
 
     for cause in err.chain() {
+        #[cfg(windows)]
+        if cause.is::<exit_route::UnavailableExitRoute>() {
+            return exit_code::GATEWAY_UNREACHABLE;
+        }
         if let Some(t) = cause.downcast_ref::<gp_tunnel::TunnelError>() {
             return match t {
                 gp_tunnel::TunnelError::MainloopAuthExpired => exit_code::AUTH_FAILED,
@@ -1478,6 +1497,8 @@ async fn run() -> Result<()> {
         Some(Commands::Status { instance, all }) => status(cli.json, instance, all).await,
         Some(Commands::Recover { instance, all }) => recover(cli.json, instance, all).await,
         Some(Commands::Doctor { instance }) => doctor(cli.json, instance).await,
+        #[cfg(windows)]
+        Some(Commands::NetworkLog { interval, count }) => network_log::run(interval, count).await,
         None => status(cli.json, None, false).await,
         Some(Commands::Portal { action }) => portal_command(action).await,
         Some(Commands::Diagnose { portal, insecure }) => diagnose(portal, insecure).await,
@@ -1825,6 +1846,10 @@ async fn diagnose(portal_arg: String, insecure: bool) -> Result<()> {
         .map_err(|reason| anyhow::anyhow!("cannot diagnose {host:?}: {reason}"))?;
 
     eprintln!("diagnosing portal: {host}\n");
+    #[cfg(windows)]
+    if let Some(advice) = exit_route::inspect().await.advice() {
+        eprintln!("  Host routing warning: {advice}");
+    }
 
     // 1. DNS resolution
     eprint!("  DNS resolution ... ");
@@ -1856,7 +1881,23 @@ async fn diagnose(portal_arg: String, insecure: bool) -> Result<()> {
     )
     .await
     {
-        Ok(Ok(_)) => eprintln!("OK ({}ms)", tcp_start.elapsed().as_millis()),
+        Ok(Ok(_stream)) => {
+            eprintln!("OK ({}ms)", tcp_start.elapsed().as_millis());
+            #[cfg(windows)]
+            if let Ok(SocketAddr::V4(peer)) = _stream.peer_addr() {
+                use gp_route::CommandRunner;
+                match gp_route::SystemCommandRunner.gateway_path(*peer.ip()) {
+                    Ok((hop, Some(index))) => {
+                        eprintln!(
+                            "  Portal route to {} via {hop} (ifIndex {index})",
+                            peer.ip()
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("  Portal route: {e}"),
+                }
+            }
+        }
         Ok(Err(e)) => {
             eprintln!("FAIL ({e})");
             anyhow::bail!("TCP connection to {host_only}:{host_port} failed: {e}");
@@ -1895,7 +1936,7 @@ async fn diagnose(portal_arg: String, insecure: bool) -> Result<()> {
         }
     }
 
-    eprintln!("\nall checks passed");
+    eprintln!("\nall portal checks passed");
     Ok(())
 }
 
@@ -3117,6 +3158,7 @@ async fn doctor_platform(json: bool, instance: Option<String>) -> Result<()> {
             degraded,
         });
     }
+    let exit_route = exit_route::inspect().await;
     phase_finish(None, "doctor_probe", scan_t0);
     note_phase_clear();
 
@@ -3189,10 +3231,14 @@ async fn doctor_platform(json: bool, instance: Option<String>) -> Result<()> {
             .filter(|i| i.liveness == LivenessProbe::Responsive && i.degraded)
             .count();
         println!(
-            "{{\"leaked_nrpt_rules\":{nrpt_json},\"openprotect_adapters\":{adapters},\"live_sessions\":{live_sessions},\"degraded_sessions\":{degraded_sessions},\"elevated\":{elevated},\"verdict\":\"{verdict_str}\",\"unknown_probes\":[{unknown_json}],\"per_instance\":[{per_instance_json}]}}"
+            "{{\"leaked_nrpt_rules\":{nrpt_json},\"openprotect_adapters\":{adapters},\"live_sessions\":{live_sessions},\"degraded_sessions\":{degraded_sessions},\"elevated\":{elevated},\"verdict\":\"{verdict_str}\",\"unknown_probes\":[{unknown_json}],\"per_instance\":[{per_instance_json}],\"tailscale_ipv4_exit_route\":\"{}\"}}",
+            exit_route.label()
         );
     } else {
         println!("opc doctor:");
+        if let Some(advice) = exit_route.advice() {
+            println!("  Host routing warning: {advice}");
+        }
         match scan.total_rules {
             Some(n) => println!("  NRPT DNS rules:              {n}"),
             None => println!("  NRPT DNS rules:              UNKNOWN (enumeration failed)"),
@@ -5072,6 +5118,9 @@ async fn connect(args: ConnectArgs) -> Result<()> {
 
     let client = GpClient::new(gp_params.clone()).context("creating HTTP client")?;
 
+    #[cfg(windows)]
+    let exit_route = exit_route::preflight().await?;
+
     // 1b. Recovery sweep for stale NRPT rules left behind by a
     // previous opc that died in a kernel-mode wait (Wintun /
     // PnP API hangs) — its rule still hijacks DNS for `.` to
@@ -5183,10 +5232,15 @@ async fn connect(args: ConnectArgs) -> Result<()> {
     tracing::info!("connecting to portal {portal_url}");
     note_phase("prelogin", PhaseKind::Auto);
     let prelogin_t0 = phase_start_with(None, "prelogin", &format!("portal={portal_url}"));
-    let prelogin = client
-        .prelogin(&portal_url)
-        .await
-        .context("portal prelogin")?;
+    #[cfg(not(windows))]
+    let prelogin = client.prelogin(&portal_url).await;
+    #[cfg(windows)]
+    let prelogin = if exit_route == exit_route::ExitRoute::Alive {
+        exit_route::retry_prelogin(|| client.prelogin(&portal_url)).await
+    } else {
+        client.prelogin(&portal_url).await
+    };
+    let prelogin = prelogin.context("portal prelogin")?;
     phase_finish(None, "prelogin", prelogin_t0);
 
     tracing::info!(
@@ -9310,12 +9364,25 @@ fn run_tunnel(
                     .join(" ")
             );
         }
+        // Resolve against the connected peer. Another DNS lookup can return
+        // a different address with round-robin DNS or a split resolver.
+        #[cfg(windows)]
+        let gateway_exclude = match session.connected_peer() {
+            Some(std::net::IpAddr::V4(ip)) => Some(ip),
+            Some(std::net::IpAddr::V6(_)) => None,
+            None => resolve_gateway_for_exclude(gateway_host),
+        }
+        .map(|ip| gp_route::gateway_for_splits(ip, &routes))
+        .transpose()?
+        .flatten();
+        #[cfg(not(windows))]
+        let gateway_exclude = resolve_gateway_for_exclude(gateway_host);
         let config = gp_route::TunConfig {
             ifname,
             instance: Some(instance.clone()),
             ipv4,
             mtu,
-            gateway_exclude: resolve_gateway_for_exclude(gateway_host),
+            gateway_exclude,
             routes,
             route_conflict,
         };

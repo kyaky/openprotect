@@ -6,11 +6,8 @@
 //! * **macOS** — shells out to `ifconfig(8)` and `route(8)` for
 //!   utun address / MTU setup plus split-route installation.
 //! * **Windows** — shells out to `netsh` for address/route management
-//!   and `route.exe` for both gateway-exclude pinning and
-//!   default-gateway discovery (parsing `route.exe print -4 0.0.0.0`).
-//!   The discovery used to go through `Get-NetRoute` in PowerShell,
-//!   but PowerShell cold-starts cost 5-15 s and routinely tripped the
-//!   subprocess timeout; route.exe finishes in under 100 ms.
+//!   and `route.exe` for gateway-exclude pinning. IP Helper selects the
+//!   pre-split next hop and interface for the actual gateway address.
 //! * Fallback — returns [`RouteError::InvalidConfig`] on other platforms.
 //!
 //! The [`CommandRunner`] trait keeps all call sites testable against a
@@ -211,6 +208,9 @@ pub struct AppliedState {
     pub installed_routes: Vec<InstalledRoute>,
     pub installed_addr: Option<Ipv4Addr>,
     pub installed_gateway_exclude: Option<GatewayPinState>,
+    /// Restrict Windows pin teardown to the interface selected before apply.
+    #[cfg(windows)]
+    pub gateway_if_index: Option<u32>,
     /// Copy of [`TunConfig::instance`], so [`revert`] can settle the
     /// persistent journal entries [`apply`] opened. `None` = journaling
     /// was off for this session.
@@ -498,6 +498,16 @@ fn map_run_error(err: io::Error, op: &'static str, program: &str) -> RouteError 
 /// beside them.
 pub trait CommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> CommandOutcome;
+
+    /// Return the next hop and, when known, interface for this destination.
+    /// Command-only runners retain their legacy, injectable discovery path.
+    #[cfg(windows)]
+    fn gateway_path(&self, _gateway: Ipv4Addr) -> Result<(String, Option<u32>), RouteError>
+    where
+        Self: Sized,
+    {
+        discover_default_gateway_win(self).map(|hop| (hop, None))
+    }
 }
 
 /// What the runner observed about the child process itself.
@@ -617,6 +627,31 @@ pub struct SystemCommandRunner;
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> CommandOutcome {
         run_with_timeout(program, args, DEFAULT_IP_COMMAND_TIMEOUT)
+    }
+
+    #[cfg(windows)]
+    fn gateway_path(&self, gateway: Ipv4Addr) -> Result<(String, Option<u32>), RouteError> {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute, MIB_IPFORWARDROW};
+        let mut row = MIB_IPFORWARDROW::default();
+        // SAFETY: row is writable for the synchronous call. The address is
+        // in network byte order and source zero lets Windows select the path.
+        let code = unsafe { GetBestRoute(u32::from_ne_bytes(gateway.octets()), 0, &mut row) };
+        if code != 0 {
+            return Err(RouteError::WinCommand {
+                program: "iphlpapi",
+                op: "resolve gateway path",
+                detail: format!("GetBestRoute({gateway}) failed with WIN32_ERROR {code}"),
+            });
+        }
+        let hop = Ipv4Addr::from(row.dwForwardNextHop.to_ne_bytes());
+        let index = row.dwForwardIfIndex;
+        if hop.is_unspecified() || index == 0 {
+            return Err(RouteError::InvalidConfig(format!(
+                "cannot pin {gateway} through an on-link or unidentified path; narrow the split routes"
+            )));
+        }
+        tracing::info!("gp-route: selected gateway {gateway} via {hop} on interface {index}");
+        Ok((hop.to_string(), Some(index)))
     }
 }
 
@@ -1568,7 +1603,6 @@ pub fn apply_with<R: CommandRunner>(
         platform_apply(
             runner,
             &TunConfig {
-                instance: None,
                 routes: deduped,
                 ..config.clone()
             },
@@ -3464,6 +3498,30 @@ fn parse_ipv4_cidr(route: &str) -> Result<(Ipv4Addr, Ipv4Addr), RouteError> {
         )));
     }
     Ok((network, ipv4_netmask(prefix)))
+}
+
+/// A host pin is needed only if a new split route could capture the peer.
+/// A /32 directed into the tunnel cannot coexist safely with a pin to the
+/// same destination. Reject it before touching the route table.
+#[cfg(windows)]
+pub fn gateway_for_splits(
+    peer: Ipv4Addr,
+    routes: &[String],
+) -> Result<Option<Ipv4Addr>, RouteError> {
+    let mut pin = None;
+    for route in routes {
+        let (network, mask) = parse_ipv4_cidr(route)?;
+        let mask = u32::from(mask);
+        if u32::from(peer) & mask == u32::from(network) & mask {
+            if mask == u32::MAX {
+                return Err(RouteError::InvalidConfig(format!(
+                    "{route} would route the VPN gateway into its own tunnel; remove this host from --only"
+                )));
+            }
+            pin = Some(peer);
+        }
+    }
+    Ok(pin)
 }
 
 fn ipv4_netmask(prefix: u8) -> Ipv4Addr {
@@ -5776,10 +5834,7 @@ fn platform_revert<R: CommandRunner>(runner: &R, state: &AppliedState) -> Revert
     // Gateway pin. Only pins we PROVED we created are deleted, and the
     // delete keys on (dest, mask, nexthop) — the exact route we added.
     //
-    // (dest, mask, nexthop) names no interface: `route.exe` resolves
-    // the outbound adapter itself, so the triple cannot by itself tell
-    // our row from a third party's identical row. That is precisely why
-    // install probes first and classifies Adopted rows as untouchable.
+    // A pre-existing triple conveys no ownership, even on the same adapter.
     if let Some(pin) = &state.installed_gateway_exclude {
         if pin.ownership == PinOwnership::Adopted {
             tracing::warn!(
@@ -5798,6 +5853,10 @@ fn platform_revert<R: CommandRunner>(runner: &R, state: &AppliedState) -> Revert
             // verification below only runs when we can name the triple.
             if let Some(ref gw) = pin.prior_entry {
                 args.push(gw);
+            }
+            let index = state.gateway_if_index.map(|i| i.to_string());
+            if let Some(ref index) = index {
+                args.extend(["if", index.as_str()]);
             }
             match run_checked(runner, "route.exe", "delete gateway pin", &args) {
                 Ok(_) => {
@@ -5863,25 +5922,17 @@ fn install_gateway_exclude_windows<R: CommandRunner>(
     state: &mut AppliedState,
     gateway: Ipv4Addr,
 ) -> Result<(), RouteError> {
-    // Discover the default gateway. We used to shell out to PowerShell
-    // (`Get-NetRoute … | Sort-Object …`) which gave us the correct
-    // multi-homed preference (InterfaceMetric + RouteMetric) — but the
-    // cold-start cost of PowerShell + CIM is 5-15s on real Windows
-    // boxes, which kept tripping the 10s subprocess timeout and
-    // failing every `opc connect`. `route.exe print -4 0.0.0.0` is a
-    // native Win32 binary, returns in <100 ms, and exposes RouteMetric
-    // directly. We lose InterfaceMetric, but the common single-NIC
-    // case is correct: the lowest-RouteMetric default route is the one
-    // the kernel will actually use.
-    let default_gw = discover_default_gateway_win(runner)?;
+    // Ask Windows about the destination, including more-specific routes.
+    // A low-metric default alone may be dead or point at a different VPN.
+    let (default_gw, if_index) = runner.gateway_path(gateway)?;
 
     let dest = gateway.to_string();
     let mask = "255.255.255.255";
 
     // HAZARD, documented in code because it drives everything below:
     // `route.exe add/delete <dest> mask <mask> <nexthop>` identifies a
-    // row by (dest, mask, nexthop) ONLY — the interface is resolved by
-    // the kernel at add time and is not part of the key we can express.
+    // row by (dest, mask, nexthop) in the text probe. The interface
+    // index can scope add/delete, but the probe cannot prove ownership.
     // A matching triple can therefore belong to another adapter's
     // route or a third party, and a blind `delete` on teardown would
     // remove something we never created. We consequently (1) probe
@@ -5915,12 +5966,12 @@ fn install_gateway_exclude_windows<R: CommandRunner>(
     // post-probe for existence, but we surface the unclassified-output
     // case so a disappearing third-party /32 can be attributed in the
     // field (see the WARN below).
-    let add_out = run_checked(
-        runner,
-        "route.exe",
-        "add gateway pin",
-        &["add", &dest, "mask", mask, &default_gw],
-    );
+    let mut args = vec!["add", &dest, "mask", mask, &default_gw];
+    let index = if_index.map(|i| i.to_string());
+    if let Some(ref index) = index {
+        args.extend(["if", index.as_str()]);
+    }
+    let add_out = run_checked(runner, "route.exe", "add gateway pin", &args);
     let add_unclassified_output = add_out.as_ref().ok().and_then(localised_add_text_residual);
     let add_err = add_out.err();
 
@@ -6011,6 +6062,7 @@ fn install_gateway_exclude_windows<R: CommandRunner>(
                     escape_log_controls(&format!("{text:?}"))
                 );
             }
+            state.gateway_if_index = if_index;
             state.installed_gateway_exclude = Some(GatewayPinState {
                 ip: gateway,
                 prior_entry: Some(default_gw),
@@ -6059,12 +6111,8 @@ fn run_netsh<R: CommandRunner>(
     run_checked(runner, "netsh", op, args).map(|_| ())
 }
 
-/// Discover the active IPv4 default gateway by parsing `route.exe print`.
-///
-/// We pick the row with the lowest `Metric` column among `0.0.0.0 / 0.0.0.0`
-/// entries. That matches the kernel's tiebreaker for routes of identical
-/// destination, so we land on the same nexthop the OS would actually use
-/// for a fresh connection to the VPN gateway.
+/// Legacy fallback for command-only runners. Unlike the native production
+/// lookup, this does not account for destination-specific routes.
 ///
 /// route.exe output (locale-independent, columns are whitespace-separated):
 ///
@@ -9446,6 +9494,63 @@ Network Destination        Netmask          Gateway       Interface  Metric
     }
 
     #[test]
+    fn gateway_pin_depends_on_split_coverage() {
+        let ip = Ipv4Addr::new(198, 51, 100, 230);
+        assert_eq!(
+            gateway_for_splits(ip, &["10.0.0.0/8".into()]).unwrap(),
+            None
+        );
+        for route in ["198.51.100.7/24", "0.0.0.0/0", "198.51.100.230/31"] {
+            assert_eq!(gateway_for_splits(ip, &[route.into()]).unwrap(), Some(ip));
+        }
+        assert!(gateway_for_splits(ip, &["0.0.0.0/0".into(), format!("{ip}/32")]).is_err());
+        assert!(gateway_for_splits(ip, &["bad-prefix".into()]).is_err());
+    }
+
+    #[test]
+    fn gateway_add_and_revert_keep_the_selected_interface() {
+        struct SpecificPath(FakeRunner);
+        impl CommandRunner for SpecificPath {
+            fn run(&self, program: &str, args: &[&str]) -> CommandOutcome {
+                self.0.run(program, args)
+            }
+            fn gateway_path(&self, gateway: Ipv4Addr) -> Result<(String, Option<u32>), RouteError> {
+                assert_eq!(gateway, Ipv4Addr::new(198, 51, 100, 230));
+                Ok(("192.0.2.1".into(), Some(17)))
+            }
+        }
+        let runner = SpecificPath(FakeRunner::new(vec![
+            Ok(FakeRunner::print_empty()),
+            Ok(FakeRunner::ok()),
+            Ok(FakeRunner::ok_stdout(
+                "198.51.100.230 255.255.255.255 192.0.2.1 192.0.2.7 20\n",
+            )),
+            Ok(FakeRunner::ok()),
+            Ok(FakeRunner::print_empty()),
+        ]));
+        let mut state = AppliedState::default();
+        install_gateway_exclude_windows(&runner, &mut state, Ipv4Addr::new(198, 51, 100, 230))
+            .unwrap();
+        assert_eq!(state.gateway_if_index, Some(17));
+        assert!(revert_with(&runner, &state).is_empty());
+        let calls = runner.0.calls.borrow();
+        for (i, verb) in [(1, "add"), (3, "delete")] {
+            assert_eq!(
+                calls[i][1..],
+                [
+                    verb,
+                    "198.51.100.230",
+                    "mask",
+                    "255.255.255.255",
+                    "192.0.2.1",
+                    "if",
+                    "17"
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn apply_windows_gateway_exclude() {
         let config = TunConfig {
             ifname: "OpenProtect".into(),
@@ -9678,6 +9783,7 @@ Network Destination        Netmask          Gateway       Interface  Metric
     #[test]
     fn revert_windows_removes_routes_and_gateway() {
         let state = AppliedState {
+            gateway_if_index: None,
             ifname: "OpenProtect".into(),
             installed_routes: vec!["10.0.0.0/8".into()],
             installed_addr: Some(Ipv4Addr::new(10, 1, 2, 3)),
@@ -10109,6 +10215,7 @@ Network Destination        Netmask          Gateway       Interface  Metric
     #[test]
     fn unconfirmed_kill_during_revert_stops_the_walk() {
         let state = AppliedState {
+            gateway_if_index: None,
             ifname: "OpenProtect".into(),
             installed_routes: vec!["10.0.0.0/8".into(), "172.16.0.0/12".into()],
             installed_addr: Some(Ipv4Addr::new(10, 1, 2, 3)),
@@ -10951,6 +11058,28 @@ Network Destination        Netmask          Gateway       Interface  Metric
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn duplicate_prefixes_keep_the_instance_journal() {
+        let dir = journal_test_dir("dedupe");
+        set_journal_root_override(Some(dir.clone()));
+        let config = TunConfig {
+            routes: vec!["10.0.0.0/8".into(), "10.0.0.1/8".into()],
+            ..split_cfg(Some("dedupe"))
+        };
+        let runner = FakeRunner::new(vec![Ok(FakeRunner::ok()), Ok(FakeRunner::ok())]);
+        let _reader = FakeRouteTableReader::ok_rows(vec![vec![FakeRouteTableReader::ours(
+            "10.0.0.0",
+            "255.0.0.0",
+        )]]);
+        let state = apply_with(&runner, &config).unwrap();
+        clear_route_table_reader_override();
+        set_journal_root_override(None);
+        assert_eq!(state.instance.as_deref(), Some("dedupe"));
+        assert_eq!(state.installed_routes.len(), 1);
+        assert!(dir.join("dedupe.journal.jsonl").is_file());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Journal entries are written with std::fs only and live across

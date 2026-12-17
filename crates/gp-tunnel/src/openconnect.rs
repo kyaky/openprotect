@@ -164,6 +164,15 @@ impl OpenConnectSession {
     /// still turns into a hard abort. The constructor-time validate
     /// callback is the only correct primitive.
     pub fn new(useragent: &str, insecure: bool) -> Result<Self, TunnelError> {
+        // On Windows this also runs WSAStartup, required for the command
+        // socket pair even when no other code has used Winsock yet.
+        #[cfg(windows)]
+        {
+            static INIT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+            // SAFETY: process-wide init, serialized before creating vpninfo.
+            let rc = *INIT.get_or_init(|| unsafe { sys::openconnect_init_ssl() });
+            ok_or_ffi(rc, "openconnect_init_ssl")?;
+        }
         let ua = CString::new(useragent)
             .map_err(|e| TunnelError::OpenConnect(format!("invalid useragent: {e}")))?;
 
@@ -299,6 +308,20 @@ impl OpenConnectSession {
         // SAFETY: returns a pointer into vpninfo-owned storage valid
         // until the next libopenconnect call; we copy immediately.
         cstr_to_opt_string(unsafe { sys::openconnect_get_dnsname(self.inner) })
+    }
+
+    /// Address libopenconnect actually selected, if available. A proxy can
+    /// return the DNS name instead. Never treat that name as an IP literal.
+    #[cfg(windows)]
+    pub fn connected_peer(&self) -> Option<std::net::IpAddr> {
+        // SAFETY: vpninfo remains live and the borrowed string is copied
+        // before making another call into libopenconnect.
+        let host = cstr_to_opt_string(unsafe { sys::openconnect_get_hostname(self.inner) })?;
+        host.strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&host)
+            .parse()
+            .ok()
     }
 
     /// Inject an authcookie obtained by the Rust auth flow.
@@ -768,6 +791,8 @@ mod target_ffi_tests {
         s.configure_target(&t).expect("configure_target");
         assert_eq!(s.get_port(), 11443, "port must reach vpninfo->port");
         assert_eq!(s.get_dnsname().as_deref(), Some("[fd00::1]"));
+        #[cfg(windows)]
+        assert_eq!(s.connected_peer(), Some("fd00::1".parse().unwrap()));
     }
 
     /// UNSW daily-connect no-regression pin: the port-less lane
@@ -781,6 +806,8 @@ mod target_ffi_tests {
         s.configure_target(&t).expect("configure_target");
         assert_eq!(s.get_port(), 443);
         assert_eq!(s.get_dnsname().as_deref(), Some("ra.vpn.unsw.edu.au"));
+        #[cfg(windows)]
+        assert_eq!(s.connected_peer(), None);
     }
 
     /// Issue #53: the insecure construction (accept-all
@@ -797,6 +824,8 @@ mod target_ffi_tests {
         let t = crate::parse_tunnel_target("203.0.113.7:11443").expect("split");
         s.configure_target(&t).expect("configure_target");
         assert_eq!(s.get_port(), 11443);
+        #[cfg(windows)]
+        assert_eq!(s.connected_peer(), Some("203.0.113.7".parse().unwrap()));
         drop(s); // vpninfo_free with the callback still installed
     }
 }
