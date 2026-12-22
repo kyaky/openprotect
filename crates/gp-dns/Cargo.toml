@@ -23,7 +23,7 @@ winreg = "0.56"
 # anyhow for the doctor-facing per-instance NRPT counter's contract
 # signature (count_windows_nrpt_for_instance). Workspace-pinned.
 anyhow = { workspace = true }
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Services",
     "Win32_Security_Cryptography",

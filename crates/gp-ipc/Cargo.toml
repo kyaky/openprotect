@@ -26,7 +26,7 @@ libc = "0.2"
 # itself on a throwaway thread and needs the raw FFI. Mirrors the
 # `windows-sys` pin the sibling `gp-dns` crate already uses.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Pipes",
